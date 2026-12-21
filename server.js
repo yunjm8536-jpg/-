@@ -7,7 +7,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 export function createServer(app, { env = process.env } = {}) {
   const cors = h => { if (env.ALLOW_ORIGIN) { h['Access-Control-Allow-Origin'] = env.ALLOW_ORIGIN; h['Access-Control-Allow-Headers'] = 'Authorization, Content-Type'; h['Access-Control-Allow-Methods'] = 'GET,POST,PUT,DELETE,OPTIONS'; } return h; };
   const json = (res, status, body) => { const t = JSON.stringify(body); res.writeHead(status, cors({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })); res.end(t); };
-  const readBody = req => new Promise((ok, no) => { let n = 0; const c = []; req.on('data', d => { n += d.length; if (n > 2e6) { no(Object.assign(new Error('요청이 너무 큽니다'), { status: 413 })); req.destroy?.(); } else c.push(d); }); req.on('end', () => ok(Buffer.concat(c).toString('utf8'))); req.on('error', no); });
+  const readBody = (req, max = 2e6) => new Promise((ok, no) => { let n = 0; const c = []; req.on('data', d => { n += d.length; if (n > max) { no(Object.assign(new Error('요청이 너무 큽니다'), { status: 413 })); req.destroy?.(); } else c.push(d); }); req.on('end', () => ok(Buffer.concat(c).toString('utf8'))); req.on('error', no); });
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://x'), p = decodeURIComponent(url.pathname), q = Object.fromEntries(url.searchParams);
@@ -18,6 +18,15 @@ export function createServer(app, { env = process.env } = {}) {
         res.writeHead(200, cors({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' })); res.write('retry: 3000\n\n');
         const close = app.hub.connect(uid, (e, d) => res.write(`event: ${e}\ndata: ${JSON.stringify(d)}\n\n`));
         const hb = setInterval(() => res.write(': ping\n\n'), 25000); req.on('close', () => { clearInterval(hb); close(); }); return;
+      }
+      if (p === '/api/llm-proxy' && req.method === 'POST') { // BAZE API 중계: 브라우저가 api.baze.co를 직접 못 부를 때(CORS) 로그인한 사용자의 요청만 전달
+        const tok = String(req.headers.authorization || '').replace(/^Bearer /i, ''), ss = app.store.data.sessions[tok];
+        if (!ss || ss.exp < Date.now()) return json(res, 401, { error: '로그인이 필요합니다' });
+        const t = await readBody(req, 80e6); let b; try { b = JSON.parse(t); } catch { return json(res, 400, { error: 'JSON 형식 오류' }); }
+        if (typeof b.url !== 'string' || !b.url.startsWith('https://api.baze.co/')) return json(res, 400, { error: '허용되지 않은 주소입니다 (api.baze.co만 가능)' });
+        const H = {}; for (const k of ['authorization', 'content-type', 'anthropic-version', 'x-api-key']) { const v = Object.entries(b.headers || {}).find(([n]) => n.toLowerCase() === k); if (v) H[k] = String(v[1]); }
+        const m = b.method === 'GET' ? 'GET' : 'POST'; let r; try { r = await fetch(b.url, { method: m, headers: H, body: m === 'GET' ? undefined : b.bodyText ?? '', signal: AbortSignal.timeout(600000) }); } catch (e) { return json(res, 502, { error: 'BAZE 서버에 연결하지 못했습니다: ' + e.message }); }
+        const out = await r.text(); res.writeHead(r.status, cors({ 'Content-Type': r.headers.get('content-type') || 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })); return res.end(out);
       }
       if (p.startsWith('/api/')) {
         let body = {}; if (req.method === 'POST' || req.method === 'PUT') { const t = await readBody(req); if (t) { try { body = JSON.parse(t); } catch { return json(res, 400, { error: 'JSON 형식 오류' }); } } }
