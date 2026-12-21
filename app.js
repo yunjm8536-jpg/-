@@ -1,7 +1,7 @@
 // 변기(RE:MATH) 서버 로직 — HTTP/SSE 어댑터(server.js)와 분리되어 있어 네트워크 없이도 테스트 가능.
 // 관리자 권한: 문제 입력·학습(/api/admin/*)은 관리자 로그인 세션에서만 허용. 일반 사용자는 읽기·변형 생성만 가능.
 import crypto from 'node:crypto'; import fs from 'node:fs';
-import { checkOriginal, lintHardcoded, generateVariant, sameAnswer, previewOriginal, TYPES } from './engine.js'; import { cleanSpec } from './text.js';
+import { checkOriginal, lintHardcoded, generateVariant, sameAnswer, previewOriginal, TYPES } from './engine.js'; import { cleanSpec, normSubject } from './text.js';
 const readJson = f => JSON.parse(fs.readFileSync(new URL(f, import.meta.url), 'utf8'));
 const DEFAULT_ADMIN = { id: 'admin-mathteacher123', salt: 'b7e1d94c2a6f80c35d1e49a7f2b06c88', hash: 'de5f6bea7f4dafb13ec98fa05409f908f7262056953407f3d0f20dfc6eda071b' }; // 비밀번호 원문은 저장하지 않는다(scrypt). 운영에서는 ADMIN_PASSWORD 환경변수로 교체 권장
 export class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
@@ -10,11 +10,11 @@ const rid = () => crypto.randomBytes(8).toString('hex'), now = () => Date.now();
 const scrypt = (pw, salt) => crypto.scryptSync(String(pw), salt, 32).toString('hex');
 const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const SHOP = [{ id: 'frame1', name: '골드 프레임', price: 300, emoji: '🖼️' }, { id: 'badge1', name: '수학왕 뱃지', price: 500, emoji: '🏅' }, { id: 'theme1', name: '다크 테마', price: 200, emoji: '🌙' }, { id: 'hat1', name: '학사모', price: 400, emoji: '🎓' }];
-const tierOf = p => p >= 2000 ? '다이아' : p >= 1000 ? '플래티넘' : p >= 500 ? '골드' : p >= 200 ? '실버' : '브론즈';
+const tierOf = p => p >= 5000 ? '챌린저' : p >= 3500 ? '마스터' : p >= 2000 ? '다이아몬드' : p >= 1000 ? '플래티넘' : p >= 500 ? '골드' : p >= 200 ? '실버' : '브론즈'; // 브론즈-실버-골드-플래티넘-다이아몬드-마스터-챌린저
 const BOT = { id: 'bot', username: '연습봇🤖', grade: '-', avatar: '🤖', points: 0, tier: '연습', practice: true };
 
 export function learn(p) { // 관리자 서버의 "학습": 구조화 → 시험 생성 → 검증을 통과해야 학습 완료   ← [외부 LLM 연동 지점: 스펙 자동 구조화]
-  p = Object.assign(p, cleanSpec(p));
+  p = Object.assign(p, cleanSpec(p)); p.subject = normSubject(p.subject);
   for (const k of ['subject', 'intro', 'goal']) if (!p[k]) throw new Error('필수 필드 누락: ' + k);
   p.structure = { unit: '', concepts: [], ...(p.structure || {}) }; const rep = {};
   const oc = checkOriginal(p); rep.원본대조 = oc.status; const lw = lintHardcoded(p); if (lw.length) rep.경고 = lw; // 원본 수치·정답 대조(실패 시 학습 거부)
@@ -29,6 +29,7 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   const O = { roundMs: 90000, nextDelay: 3000, startDelay: 1500, botWaitMs: 30000, graceMs: 20000, sessionMs: 30 * 864e5, adminSessionMs: 12 * 36e5, ...opts };
   const D = store.data, save = () => store.save();
   const ADMIN = { id: (env.ADMIN_ID || DEFAULT_ADMIN.id).toLowerCase(), salt: DEFAULT_ADMIN.salt, hash: env.ADMIN_PASSWORD ? scrypt(env.ADMIN_PASSWORD, DEFAULT_ADMIN.salt) : DEFAULT_ADMIN.hash };
+  let mig = false; for (const p of D.problems) { const n = normSubject(p.subject); if (n !== p.subject) { p.subject = n; mig = true; } } if (mig) store.save(true); // 이미 저장된 문제의 과목명도 새 분류로 정리
   // 최초 실행: 예시 문제 적재
   if (!D.problems.length) { D.problems.push(learn({ ...readJson('./seed.json'), id: 'seed-quad' }), learn({ ...readJson('./figseed.json'), id: 'seed-fig' })); store.save(true); }
 
@@ -112,7 +113,7 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   async function route(method, path, q, b, headers, ip) {
     const s = path.replace(/^\/api\/?/, '').split('/').filter(Boolean), k = s[0];
     if (k === 'health') return { ok: true, online: hub.online() };
-    if (k === 'config') return { googleClientId: env.GOOGLE_CLIENT_ID || '' };
+    if (k === 'config') return {};
     if (k === 'auth') return authRoute(method, s, q, b, headers, ip);
     const tok = (headers.authorization || '').replace(/^Bearer /i, '') || q.token || ''; const ss = D.sessions[tok];
     if (!ss || ss.exp < now()) bad('로그인이 필요합니다', 401); const me = userOf(ss.userId); if (!me) bad('로그인이 필요합니다', 401);
@@ -173,11 +174,6 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
         let acc = D.accounts.find(x => x.id === ADMIN.id); if (!acc) { const u = mkUser('관리자', { isAdmin: true, grade: '교사' }); acc = { id: ADMIN.id, provider: 'admin', userId: u.id, createdAt: now() }; D.accounts.push(acc); }
         fails.delete(key); return newSession(userOf(acc.userId), true); }
       const acc = D.accounts.find(x => x.id === id && x.provider === 'local'); if (!acc || !same(scrypt(pw, acc.salt), acc.hash)) { failed(key); bad('아이디 또는 비밀번호가 올바르지 않습니다', 401); } fails.delete(key); return newSession(userOf(acc.userId)); }
-    if (a === 'google') { const cid = env.GOOGLE_CLIENT_ID; if (!cid) bad('구글 로그인이 설정되지 않았습니다 (서버 GOOGLE_CLIENT_ID)', 501);
-      let info; try { const r = await fetchFn('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(b.credential || ''))); if (!r.ok) throw new Error('토큰 거부'); info = await r.json(); } catch { bad('구글 인증에 실패했습니다', 401); }
-      if (info.aud !== cid || !info.sub || (info.exp && +info.exp * 1000 < now()) || (info.email_verified !== undefined && String(info.email_verified) !== 'true')) bad('구글 로그인 정보가 올바르지 않습니다', 401);
-      const key = 'google:' + info.sub; let acc = D.accounts.find(x => x.id === key); if (!acc) { const u = mkUser((info.name || (info.email || '').split('@')[0] || 'google').slice(0, 20)); acc = { id: key, provider: 'google', email: info.email, userId: u.id, createdAt: now() }; D.accounts.push(acc); save(); sync('rank'); }
-      return newSession(userOf(acc.userId)); }
     bad('404', 404);
   }
   return { handle, hub, store, _internals: { M, Q, inMatch, D } };

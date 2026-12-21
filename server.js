@@ -1,5 +1,5 @@
 // HTTP 서버: 정적 파일(public/) + REST(/api/*) + SSE(/api/events). 외부 의존성은 mathjs 하나뿐.
-// 실행: node server.js   (환경변수: PORT, DATA_FILE, ADMIN_ID, ADMIN_PASSWORD, GOOGLE_CLIENT_ID, ALLOW_ORIGIN)
+// 실행: node server.js   (환경변수: PORT, DATA_FILE, ADMIN_ID, ADMIN_PASSWORD, ALLOW_ORIGIN)
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js'; import { createStore } from './store.js';
 const ROOT = path.dirname(fileURLToPath(import.meta.url)), PUB = path.join(ROOT, 'public');

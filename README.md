@@ -35,10 +35,8 @@ Render 기준: New → Web Service → 이 폴더를 GitHub 에 올려 연결 �
 | DATA_FILE | 데이터 파일 경로 | ./data/db.json |
 | ADMIN_ID | 관리자 아이디 | admin-mathteacher123 |
 | ADMIN_PASSWORD | 관리자 비밀번호(설정하면 기본값 대신 사용) | 요청하신 비밀번호(해시로 내장) — **공개 배포 시 반드시 환경변수로 교체 권장** |
-| GOOGLE_CLIENT_ID | 구글 로그인용 OAuth 웹 클라이언트 ID (비우면 구글 버튼 숨김) | 없음 |
 | ALLOW_ORIGIN | 화면을 다른 주소에 올릴 때 허용할 출처(CORS) | 없음 |
 
-구글 로그인: Google Cloud 콘솔에서 OAuth 웹 클라이언트를 만들고, 승인된 자바스크립트 원본에 서버의 https 주소를 등록한 뒤 `GOOGLE_CLIENT_ID` 를 설정합니다. 서버가 구글에 토큰을 직접 확인합니다.
 
 ## 권한 흐름
 1. 로그인하면 서버가 세션 토큰을 발급합니다(일반 30일, 관리자 12시간). 관리자 토큰은 탭을 닫으면 사라집니다.
