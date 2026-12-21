@@ -156,9 +156,9 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
     if (s[2] === 'comments') { if (!clip(b.text, 500).trim()) bad('댓글을 입력하세요'); p.comments.push({ id: rid(), userId: me.id, text: clip(b.text, 500), createdAt: now() }); save(); sync('board'); return {}; }
     if (s[2] === 'like') { const i = p.likes.indexOf(me.id); i < 0 ? p.likes.push(me.id) : p.likes.splice(i, 1); save(); sync('board'); return { likes: p.likes.length }; }
     if (method === 'GET') { p.views++; save(); return { ...p, author: nm(p.userId), edited: !!p.editedAt, comments: p.comments.map(c => ({ ...c, author: nm(c.userId) })) }; }
-    if (p.userId !== me.id && !me.isAdmin) bad('권한 없음', 403);
+    if (p.userId !== me.id && !(me.isAdmin && method === "DELETE")) bad('권한 없음', 403);
     if (method === 'PUT') { if (!clip(b.title, 100).trim()) bad('제목을 입력하세요'); Object.assign(p, { title: clip(b.title, 100), content: clip(b.content, 5000), editedAt: now() }); save(); sync('board'); return p; }
-    D.posts = P.filter(x => x.id !== p.id); save(); sync('board'); return null;
+    if(method!=="DELETE") bad("허용되지 않은 요청",405); D.posts = P.filter(x => x.id !== p.id); save(); sync('board'); return null;
   }
   function adminRoute(method, s, b) { // s[0] === 'admin'
     if (s[1] !== 'problems') bad('404', 404);
