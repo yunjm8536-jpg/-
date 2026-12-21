@@ -1,0 +1,77 @@
+{
+ "subject": "공통수학 1",
+ "title": "이차방정식 근과 계수 (예시)",
+ "source": "예시 기출",
+ "no": 1,
+ "structure": {
+  "unit": "이차방정식의 근과 계수의 관계",
+  "concepts": [
+   "근과 계수의 관계",
+   "곱셈공식 변형"
+  ],
+  "conditionRelations": "두 근의 합·곱이 계수로 주어짐",
+  "target": "근의 거듭제곱 합",
+  "keyIdea": "직접 근을 구하지 않고 합·곱으로 표현",
+  "solutionFlow": [
+   "합·곱 구하기",
+   "식 변형",
+   "대입"
+  ],
+  "requiredThinking": "대칭식 변형",
+  "difficultyFactors": [
+   "식 변형 단계 수"
+  ]
+ },
+ "params": [
+  {
+   "name": "a",
+   "min": 2,
+   "max": 9,
+   "orig": 4
+  },
+  {
+   "name": "b",
+   "min": 1,
+   "max": 9,
+   "orig": 3
+  }
+ ],
+ "constraints": [
+  "a>1",
+  "b>0",
+  "a^2-4*b>0"
+ ],
+ "intro": "이차방정식 $x^2-[[a]]x+[[b]]=0$ 의 두 근을 $\\alpha,\\beta$ 라 하자.",
+ "conditions": [],
+ "hints": [
+  "근과 계수의 관계로 $\\alpha+\\beta$, $\\alpha\\beta$ 를 먼저 구하세요."
+ ],
+ "goal": {
+  "text": "$\\alpha^2+\\beta^2$ 의 값을 구하시오.",
+  "answerExpr": "a^2-2*b",
+  "verifyExpr": "(a)*(a)-2*b",
+  "steps": [
+   "$\\alpha+\\beta=[[a]]$, $\\alpha\\beta=[[b]]$",
+   "$\\alpha^2+\\beta^2=(\\alpha+\\beta)^2-2\\alpha\\beta=[[=a^2]]-[[=2*b]]$",
+   "따라서 답은 $[[=a^2-2*b]]$"
+  ]
+ },
+ "applied": {
+  "text": "$\\alpha^3+\\beta^3$ 의 값을 구하시오.",
+  "answerExpr": "a^3-3*a*b",
+  "steps": [
+   "$\\alpha+\\beta=[[a]]$, $\\alpha\\beta=[[b]]$",
+   "$\\alpha^3+\\beta^3=(\\alpha+\\beta)^3-3\\alpha\\beta(\\alpha+\\beta)$",
+   "따라서 답은 $[[=a^3-3*a*b]]$"
+  ]
+ },
+ "advanced": {
+  "text": "$\\alpha^2,\\ \\beta^2$ 을 두 근으로 하는 이차방정식 $x^2+px+q=0$ 에 대하여 $p+q$ 의 값을 구하시오.",
+  "answerExpr": "-(a^2-2*b)+b^2",
+  "steps": [
+   "$\\alpha^2+\\beta^2=[[=a^2-2*b]]$, $\\alpha^2\\beta^2=[[=b^2]]$",
+   "$p=-([[=a^2-2*b]])$, $q=[[=b^2]]$",
+   "따라서 $p+q=[[=-(a^2-2*b)+b^2]]$"
+  ]
+ }
+}

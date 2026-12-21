@@ -1,0 +1,184 @@
+// 변기(RE:MATH) 서버 로직 — HTTP/SSE 어댑터(server.js)와 분리되어 있어 네트워크 없이도 테스트 가능.
+// 관리자 권한: 문제 입력·학습(/api/admin/*)은 관리자 로그인 세션에서만 허용. 일반 사용자는 읽기·변형 생성만 가능.
+import crypto from 'node:crypto'; import fs from 'node:fs';
+import { checkOriginal, lintHardcoded, generateVariant, sameAnswer, previewOriginal, TYPES } from './engine.js'; import { cleanSpec } from './text.js';
+const readJson = f => JSON.parse(fs.readFileSync(new URL(f, import.meta.url), 'utf8'));
+const DEFAULT_ADMIN = { id: 'admin-mathteacher123', salt: 'b7e1d94c2a6f80c35d1e49a7f2b06c88', hash: 'de5f6bea7f4dafb13ec98fa05409f908f7262056953407f3d0f20dfc6eda071b' }; // 비밀번호 원문은 저장하지 않는다(scrypt). 운영에서는 ADMIN_PASSWORD 환경변수로 교체 권장
+export class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const bad = (m, s = 400) => { throw new HttpError(s, m); };
+const rid = () => crypto.randomBytes(8).toString('hex'), now = () => Date.now();
+const scrypt = (pw, salt) => crypto.scryptSync(String(pw), salt, 32).toString('hex');
+const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+const SHOP = [{ id: 'frame1', name: '골드 프레임', price: 300, emoji: '🖼️' }, { id: 'badge1', name: '수학왕 뱃지', price: 500, emoji: '🏅' }, { id: 'theme1', name: '다크 테마', price: 200, emoji: '🌙' }, { id: 'hat1', name: '학사모', price: 400, emoji: '🎓' }];
+const tierOf = p => p >= 2000 ? '다이아' : p >= 1000 ? '플래티넘' : p >= 500 ? '골드' : p >= 200 ? '실버' : '브론즈';
+const BOT = { id: 'bot', username: '연습봇🤖', grade: '-', avatar: '🤖', points: 0, tier: '연습', practice: true };
+
+export function learn(p) { // 관리자 서버의 "학습": 구조화 → 시험 생성 → 검증을 통과해야 학습 완료   ← [외부 LLM 연동 지점: 스펙 자동 구조화]
+  p = Object.assign(p, cleanSpec(p));
+  for (const k of ['subject', 'intro', 'goal']) if (!p[k]) throw new Error('필수 필드 누락: ' + k);
+  p.structure = { unit: '', concepts: [], ...(p.structure || {}) }; const rep = {};
+  const oc = checkOriginal(p); rep.원본대조 = oc.status; const lw = lintHardcoded(p); if (lw.length) rep.경고 = lw; // 원본 수치·정답 대조(실패 시 학습 거부)
+  for (const t of TYPES) { if (t !== '유사 변형' && !(t === '응용 변형' ? p.applied : p.advanced)) { rep[t] = '스펙 없음'; continue; }
+    try { generateVariant({ ...p, id: 't' }, { type: t, seed: 1 }); rep[t] = 'OK'; } catch (e) { rep[t] = '실패: ' + e.message; } }
+  if (Array.isArray(p.options)) { rep.options = {}; p.options = p.options.filter(o => { try { if (!o.name) throw new Error('name 없음'); const v = generateVariant({ ...p, id: 't' }, { type: '유사 변형', seed: 1, optionName: o.name }); rep.options[o.name] = v.option === o.name ? 'OK' : '실패'; return v.option === o.name; } catch (e) { rep.options[o?.name || '?'] = '실패: ' + e.message; return false; } }); }
+  if (rep['유사 변형'] !== 'OK') throw new Error('유사 변형 시험 생성 실패: ' + rep['유사 변형'] + ' (answerExpr/constraints/steps 마지막 단계에 정답 [[=answerExpr]] 포함 여부 점검)');
+  p.learned = true; p.learnReport = rep; return p;
+}
+
+export function createApp({ store, env = process.env, fetchFn = globalThis.fetch, opts = {} } = {}) {
+  const O = { roundMs: 90000, nextDelay: 3000, startDelay: 1500, botWaitMs: 30000, graceMs: 20000, sessionMs: 30 * 864e5, adminSessionMs: 12 * 36e5, ...opts };
+  const D = store.data, save = () => store.save();
+  const ADMIN = { id: (env.ADMIN_ID || DEFAULT_ADMIN.id).toLowerCase(), salt: DEFAULT_ADMIN.salt, hash: env.ADMIN_PASSWORD ? scrypt(env.ADMIN_PASSWORD, DEFAULT_ADMIN.salt) : DEFAULT_ADMIN.hash };
+  // 최초 실행: 예시 문제 적재
+  if (!D.problems.length) { D.problems.push(learn({ ...readJson('./seed.json'), id: 'seed-quad' }), learn({ ...readJson('./figseed.json'), id: 'seed-fig' })); store.save(true); }
+
+  // ───────── SSE 허브 (실시간 푸시) ─────────
+  const conns = new Map(); // userId -> Set(send)
+  const hub = {
+    connect(uid, send) { if (!conns.has(uid)) conns.set(uid, new Set()); conns.get(uid).add(send); resume(uid);
+      return () => { const s = conns.get(uid); s?.delete(send); if (s && !s.size) { conns.delete(uid); disconnected(uid); } }; },
+    emitTo(uid, e, d) { conns.get(uid)?.forEach(f => { try { f(e, d); } catch { } }); },
+    broadcast(e, d) { conns.forEach(set => set.forEach(f => { try { f(e, d); } catch { } })); },
+    online: () => conns.size,
+  };
+  const sync = topic => hub.broadcast('sync', { topic, at: now() });
+
+  // ───────── 공통 헬퍼 ─────────
+  const rankList = () => D.users.filter(u => !u.isAdmin).sort((a, b) => b.points - a.points || b.w - a.w || a.createdAt - b.createdAt);
+  const pub = u => { const x = { ...u }; x.tier = tierOf(u.points); x.winRate = u.w + u.l + u.d ? +(100 * u.w / (u.w + u.l + u.d)).toFixed(2) : 0; x.rank = u.isAdmin ? null : rankList().findIndex(r => r.id === u.id) + 1; return x; };
+  const userOf = id => D.users.find(u => u.id === id);
+  const nm = id => userOf(id)?.username || '(탈퇴)';
+  const learnedProblems = () => D.problems.filter(p => p.learned);
+  const mkUser = (name, extra = {}) => { const u = { id: rid(), username: String(name || 'user').trim().slice(0, 20) || 'user', grade: '고1', avatar: '🙂', points: 0, w: 0, l: 0, d: 0, items: [], equipped: [], createdAt: now(), ...extra }; D.users.push(u); return u; };
+  const newSession = (u, admin = false) => { const t = crypto.randomBytes(24).toString('hex'); for (const [k, v] of Object.entries(D.sessions)) if (v.exp < now()) delete D.sessions[k]; D.sessions[t] = { userId: u.id, admin, exp: now() + (admin ? O.adminSessionMs : O.sessionMs) }; save(); return { token: t, user: pub(u) }; };
+  const normId = s => String(s || '').trim().toLowerCase();
+  const checkId = raw => { const id = normId(raw); if (!id) return { ok: false, msg: '' };
+    if (!/^[a-z0-9][a-z0-9_-]{3,19}$/.test(id)) return { ok: false, msg: '4~20자의 영문 소문자·숫자·_·- 만 사용할 수 있습니다 (대소문자 구분 없음)' };
+    if (id === ADMIN.id || id.startsWith('admin')) return { ok: false, msg: '사용할 수 없는 아이디입니다 (admin 으로 시작하는 아이디는 예약됨)' };
+    if (D.accounts.some(a => a.id === id)) return { ok: false, msg: '이미 사용 중인 아이디입니다' };
+    return { ok: true, msg: '사용 가능한 아이디입니다' }; };
+  const fails = new Map(); // 로그인 시도 제한(메모리)
+  const guard = k => { const f = fails.get(k); if (f && now() < f.until) bad(`로그인 시도가 너무 많습니다. ${Math.ceil((f.until - now()) / 1000)}초 후 다시 시도하세요`, 429); };
+  const failed = k => { const f = fails.get(k) || { n: 0, until: 0 }; f.n++; if (f.n >= 5) { f.n = 0; f.until = now() + 60000; } fails.set(k, f); };
+
+  // ───────── 대결 (실제 유저 간 5판 3선승제) ─────────
+  const Q = new Map(), M = new Map(), inMatch = new Map(); // Q: subject -> [{uid, t}], M: id -> match, inMatch: uid -> matchId
+  const toMatch = (m, e, d) => m.ids.forEach(i => i !== 'bot' && hub.emitTo(i, e, d));
+  const after = (m, ms, f) => { const t = setTimeout(() => { if (!m.ended) f(); }, ms); t.unref?.(); m.timers.push(t); return t; };
+  const roundPayload = m => ({ round: m.round, body: m.cur.v.body, figure: m.cur.v.figure, deadline: m.cur.deadline, score: { ...m.score } });
+  function startMatch(subject, ids, practice) {
+    const m = { id: rid(), subject, ids, practice, score: Object.fromEntries(ids.map(i => [i, 0])), round: 0, cur: null, ended: false, timers: [] };
+    M.set(m.id, m); ids.forEach(i => i !== 'bot' && inMatch.set(i, m.id));
+    m.players = ids.map(i => i === 'bot' ? BOT : pub(userOf(i)));
+    toMatch(m, 'battle:start', { players: m.players, practice }); after(m, O.startDelay, () => nextRound(m));
+  }
+  function nextRound(m) {
+    const pool = learnedProblems().filter(p => p.subject === m.subject); let v = null;
+    for (let i = 0; i < 6 && !v && pool.length; i++) { try { v = generateVariant(pool[Math.floor(Math.random() * pool.length)], { type: '유사 변형' }); } catch { } }
+    if (!v) { toMatch(m, 'battle:error', '문제를 생성하지 못해 대결을 종료합니다'); return finish(m, null, { silent: true }); }
+    m.round++; m.cur = { v, solved: false, deadline: now() + O.roundMs };
+    toMatch(m, 'battle:round', roundPayload(m)); m.cur.timer = after(m, O.roundMs, () => endRound(m, null));
+    if (m.practice && Math.random() < 0.5) after(m, 8000 + Math.random() * 40000, () => endRound(m, 'bot'));
+  }
+  function endRound(m, winner) {
+    if (!m.cur || m.cur.solved) return; m.cur.solved = true; clearTimeout(m.cur.timer); if (winner) m.score[winner]++;
+    toMatch(m, 'battle:result', { winner, answer: String(m.cur.v.answer), score: { ...m.score } });
+    const [a, b] = m.ids; if (m.score[a] === 3 || m.score[b] === 3 || m.round >= 5) { const w = m.score[a] === m.score[b] ? null : (m.score[a] > m.score[b] ? a : b); after(m, 1200, () => finish(m, w)); } else after(m, O.nextDelay, () => nextRound(m));
+  }
+  function finish(m, winner, { silent = false } = {}) {
+    if (m.ended) return; m.ended = true; m.timers.forEach(clearTimeout); M.delete(m.id); m.ids.forEach(i => inMatch.get(i) === m.id && inMatch.delete(i));
+    if (!m.practice && !silent) { for (const i of m.ids) { const u = userOf(i); if (!u) continue; if (!winner) u.d++; else if (winner === i) { u.w++; u.points += 100; } else u.l++; } save(); sync('rank'); }
+    if (!silent) m.ids.forEach(i => { if (i === 'bot') return; hub.emitTo(i, 'battle:end', { winner, reward: !m.practice && winner === i ? 100 : 0, practice: m.practice }); });
+  }
+  function leave(uid) { for (const [s, arr] of Q) { const k = arr.filter(x => { if (x.uid === uid) { clearTimeout(x.t); return false; } return true; }); k.length ? Q.set(s, k) : Q.delete(s); }
+    const m = M.get(inMatch.get(uid)); if (m) { const other = m.ids.find(i => i !== uid); finish(m, m.practice ? null : other); } }
+  function disconnected(uid) { const t = setTimeout(() => { if (!conns.has(uid)) leave(uid); }, O.graceMs); t.unref?.(); }
+  function resume(uid) { const m = M.get(inMatch.get(uid)); if (!m) return; hub.emitTo(uid, 'battle:start', { players: m.players, practice: m.practice }); if (m.cur && !m.cur.solved) hub.emitTo(uid, 'battle:round', roundPayload(m)); }
+  function matchReq(uid, subject) {
+    if (inMatch.has(uid)) bad('이미 진행 중인 대결이 있습니다'); if (!learnedProblems().some(p => p.subject === subject)) bad('해당 과목에 학습된 문제가 없습니다');
+    leave(uid); const arr = Q.get(subject) || []; const other = arr.find(x => x.uid !== uid);
+    if (other) { clearTimeout(other.t); Q.set(subject, arr.filter(x => x !== other)); return startMatch(subject, [other.uid, uid], false); }
+    const ent = { uid, t: null }; ent.t = setTimeout(() => { Q.set(subject, (Q.get(subject) || []).filter(x => x !== ent)); if (conns.has(uid) && !inMatch.has(uid)) startMatch(subject, [uid, 'bot'], true); }, O.botWaitMs); ent.t.unref?.();
+    Q.set(subject, [...arr, ent]); hub.emitTo(uid, 'battle:waiting', { botAfterMs: O.botWaitMs });
+  }
+  function answerReq(uid, answer) { const m = M.get(inMatch.get(uid)); if (!m?.cur || m.cur.solved) return;
+    if (sameAnswer(String(answer ?? ''), String(m.cur.v.answer))) endRound(m, uid); else hub.emitTo(uid, 'battle:wrong', {}); }
+
+  // ───────── HTTP API ─────────
+  async function handle({ method = 'GET', path: p, query = {}, body = {}, headers = {}, ip = '?' }) {
+    try { return { status: 200, body: await route(method, p, query, body || {}, headers, ip) ?? {} }; }
+    catch (e) { if (e instanceof HttpError) return { status: e.status, body: { error: e.message } }; console.error(e); return { status: 500, body: { error: '서버 오류: ' + e.message } }; }
+  }
+  async function route(method, path, q, b, headers, ip) {
+    const s = path.replace(/^\/api\/?/, '').split('/').filter(Boolean), k = s[0];
+    if (k === 'health') return { ok: true, online: hub.online() };
+    if (k === 'config') return { googleClientId: env.GOOGLE_CLIENT_ID || '' };
+    if (k === 'auth') return authRoute(method, s, q, b, headers, ip);
+    const tok = (headers.authorization || '').replace(/^Bearer /i, '') || q.token || ''; const ss = D.sessions[tok];
+    if (!ss || ss.exp < now()) bad('로그인이 필요합니다', 401); const me = userOf(ss.userId); if (!me) bad('로그인이 필요합니다', 401);
+    // ── 관리자 전용: 문제 입력·학습 ──
+    if (k === 'admin') { if (!ss.admin || !me.isAdmin) bad('Forbidden: 관리자 권한이 필요합니다', 403); return adminRoute(method, s, b); }
+    if (k === 'me') { if (method === 'PUT') { for (const f of ['username', 'grade', 'avatar']) if (b[f]) me[f] = String(b[f]).slice(0, 20); save(); sync('rank'); } return pub(me); }
+    if (k === 'rank') { const lim = Math.min(100, +q.limit || 20), all = rankList(); return { top: all.slice(0, lim).map((u, i) => ({ rank: i + 1, id: u.id, username: u.username, avatar: u.avatar, equipped: u.equipped, tier: tierOf(u.points), points: u.points, w: u.w, l: u.l, d: u.d })), total: all.length, me: me.isAdmin ? null : all.findIndex(u => u.id === me.id) + 1 }; }
+    if (k === 'problems') { if (method !== 'GET') bad('Forbidden: 문제 입력·학습은 관리자 서버(관리자 로그인)에서만 가능합니다', 403);
+      if (s[2] === 'preview') { const x = learnedProblems().find(v => v.id === s[1]); if (!x) bad('학습된 문제가 없습니다', 404); return previewOriginal(x, q.option); }
+      if (s[2] === 'spec') { const x = learnedProblems().find(v => v.id === s[1]); if (!x) bad('학습된 문제가 없습니다', 404); const { learnReport, ...sp } = x; return sp; }
+      return learnedProblems().map(x => ({ id: x.id, code: x.id.slice(-4).toUpperCase(), subject: x.subject, title: x.title, source: x.source, no: x.no, unit: x.structure?.unit, concepts: x.structure?.concepts || [], hasFigure: !!x.figure, options: (x.options || []).map(o => ({ name: o.name, keywords: o.keywords || [] })), types: TYPES.filter(t => t === '유사 변형' || (t === '응용 변형' ? x.applied : x.advanced)) })); }
+    if (k === 'variants') {
+      if (s[1] === 'custom') { const base = learnedProblems().find(x => x.id === b.problemId); if (!base || !b.spec) bad('원본 문제 또는 스펙이 없습니다');
+        let spec; try { spec = learn(JSON.parse(JSON.stringify({ ...b.spec, id: base.id + '_ai', subject: base.subject, options: undefined }))); } catch (e) { bad(e.message, 422); }
+        try { const v = generateVariant(spec, { type: '유사 변형' }); return { ...v, problemId: base.id, type: TYPES.includes(b.type) ? b.type : v.type, ai: true, option: 'AI 맞춤: ' + String(b.requirements || '').slice(0, 100), note: undefined, unit: base.structure?.unit }; } catch (e) { bad(e.message, 422); } }
+      const x = learnedProblems().find(v => v.id === b.problemId); if (!x) bad('학습된 문제가 없습니다', 404);
+      try { return generateVariant(x, { type: b.type, requirements: String(b.requirements || '').slice(0, 200) }); } catch (e) { bad(e.message, 422); } }
+    if (k === 'archive') { if (method === 'GET') return D.archive.filter(a => a.userId === me.id && (!q.subject || a.subject === q.subject) && (!q.type || a.type === q.type));
+      if (method === 'POST') { const it = { id: rid(), userId: me.id, subject: D.problems.find(x => x.id === b.problemId)?.subject, savedAt: now() }; for (const f of ['problemId', 'type', 'seed', 'body', 'figure', 'hints', 'steps', 'answer', 'option', 'ai', 'unit']) if (b[f] !== undefined) it[f] = b[f]; D.archive.push(it); save(); return it; }
+      D.archive = D.archive.filter(a => !(a.id === s[1] && a.userId === me.id)); save(); return null; }
+    if (k === 'posts') return posts(method, s, b, me);
+    if (k === 'shop') { if (!s[1]) return SHOP; const it = SHOP.find(i => i.id === b.itemId);
+      if (s[1] === 'buy') { if (!it) bad('없는 아이템'); if (me.items.includes(it.id)) bad('이미 보유'); if (me.points < it.price) bad('포인트 부족'); me.points -= it.price; me.items.push(it.id); sync('rank'); }
+      else { if (!me.items.includes(b.itemId)) bad('미보유'); const i = me.equipped.indexOf(b.itemId); i < 0 ? me.equipped.push(b.itemId) : me.equipped.splice(i, 1); } save(); return pub(me); }
+    if (k === 'battle') { if (s[1] === 'match') matchReq(me.id, String(b.subject || '')); else if (s[1] === 'answer') answerReq(me.id, b.answer); else if (s[1] === 'leave') leave(me.id); else bad('404', 404); return { ok: true }; }
+    bad('404', 404);
+  }
+  function posts(method, s, b, me) {
+    const P = D.posts, find = id => P.find(x => x.id === id) || bad('게시글이 없습니다', 404), clip = (t, n) => String(t ?? '').slice(0, n);
+    if (!s[1]) { if (method === 'GET') return P.map(p => ({ id: p.id, title: p.title, author: nm(p.userId), createdAt: p.createdAt, views: p.views, likes: p.likes.length, comments: p.comments.length, edited: !!p.editedAt })).reverse();
+      if (!clip(b.title, 100).trim()) bad('제목을 입력하세요'); const p = { id: rid(), userId: me.id, title: clip(b.title, 100), content: clip(b.content, 5000), createdAt: now(), views: 0, likes: [], comments: [] }; P.push(p); save(); sync('board'); return p; }
+    const p = find(s[1]);
+    if (s[2] === 'comments') { if (!clip(b.text, 500).trim()) bad('댓글을 입력하세요'); p.comments.push({ id: rid(), userId: me.id, text: clip(b.text, 500), createdAt: now() }); save(); sync('board'); return {}; }
+    if (s[2] === 'like') { const i = p.likes.indexOf(me.id); i < 0 ? p.likes.push(me.id) : p.likes.splice(i, 1); save(); sync('board'); return { likes: p.likes.length }; }
+    if (method === 'GET') { p.views++; save(); return { ...p, author: nm(p.userId), edited: !!p.editedAt, comments: p.comments.map(c => ({ ...c, author: nm(c.userId) })) }; }
+    if (p.userId !== me.id && !me.isAdmin) bad('권한 없음', 403);
+    if (method === 'PUT') { if (!clip(b.title, 100).trim()) bad('제목을 입력하세요'); Object.assign(p, { title: clip(b.title, 100), content: clip(b.content, 5000), editedAt: now() }); save(); sync('board'); return p; }
+    D.posts = P.filter(x => x.id !== p.id); save(); sync('board'); return null;
+  }
+  function adminRoute(method, s, b) { // s[0] === 'admin'
+    if (s[1] !== 'problems') bad('404', 404);
+    if (s[2] === 'check') { try { const q = learn(JSON.parse(JSON.stringify({ ...b, id: 'chk' }))); return { ok: true, report: q.learnReport }; } catch (e) { return { ok: false, error: e.message }; } }
+    if (method === 'GET') return D.problems;
+    if (method === 'POST') { let p; try { p = learn({ ...b, id: rid(), createdAt: now() }); } catch (e) { bad(e.message, 422); } let n = 1; const t0 = p.title || ((p.source || '') + ' ' + (p.no || '')).trim() || '제목 없음';
+      while (D.problems.some(x => x.subject === p.subject && x.title === (n > 1 ? `${t0} (${n})` : t0))) n++; p.title = n > 1 ? `${t0} (${n})` : t0; D.problems.push(p); save(); sync('problems'); return p; }
+    if (method === 'DELETE') { D.problems = D.problems.filter(x => x.id !== s[2]); save(); sync('problems'); return null; }
+    bad('404', 404);
+  }
+  async function authRoute(method, s, q, b, headers, ip) {
+    const a = s[1];
+    if (a === 'check-id') return checkId(q.id);
+    if (a === 'logout') { const t = (headers.authorization || '').replace(/^Bearer /i, ''); if (D.sessions[t]) { const uid = D.sessions[t].userId; delete D.sessions[t]; save(); if (![...Object.values(D.sessions)].some(v => v.userId === uid)) leave(uid); } return {}; }
+    if (a === 'signup') { const c = checkId(b.loginId); if (!c.ok) bad(c.msg || '아이디를 입력하세요'); const pw = String(b.pw || '');
+      if (pw.length < 6) bad('비밀번호는 6자 이상이어야 합니다'); if (pw.length > 100) bad('비밀번호가 너무 깁니다'); if (normId(pw) === normId(b.loginId)) bad('비밀번호는 아이디와 달라야 합니다');
+      const id = normId(b.loginId), u = mkUser(String(b.name || '').trim() || id), salt = crypto.randomBytes(16).toString('hex'); D.accounts.push({ id, provider: 'local', salt, hash: scrypt(pw, salt), userId: u.id, createdAt: now() }); save(); sync('rank'); return newSession(u); }
+    if (a === 'login') { const id = normId(b.loginId), key = id + '|' + ip; guard(key); const pw = String(b.pw || '');
+      if (id === ADMIN.id) { if (!same(scrypt(pw, ADMIN.salt), ADMIN.hash)) { failed(key); bad('아이디 또는 비밀번호가 올바르지 않습니다', 401); }
+        let acc = D.accounts.find(x => x.id === ADMIN.id); if (!acc) { const u = mkUser('관리자', { isAdmin: true, grade: '교사' }); acc = { id: ADMIN.id, provider: 'admin', userId: u.id, createdAt: now() }; D.accounts.push(acc); }
+        fails.delete(key); return newSession(userOf(acc.userId), true); }
+      const acc = D.accounts.find(x => x.id === id && x.provider === 'local'); if (!acc || !same(scrypt(pw, acc.salt), acc.hash)) { failed(key); bad('아이디 또는 비밀번호가 올바르지 않습니다', 401); } fails.delete(key); return newSession(userOf(acc.userId)); }
+    if (a === 'google') { const cid = env.GOOGLE_CLIENT_ID; if (!cid) bad('구글 로그인이 설정되지 않았습니다 (서버 GOOGLE_CLIENT_ID)', 501);
+      let info; try { const r = await fetchFn('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(b.credential || ''))); if (!r.ok) throw new Error('토큰 거부'); info = await r.json(); } catch { bad('구글 인증에 실패했습니다', 401); }
+      if (info.aud !== cid || !info.sub || (info.exp && +info.exp * 1000 < now()) || (info.email_verified !== undefined && String(info.email_verified) !== 'true')) bad('구글 로그인 정보가 올바르지 않습니다', 401);
+      const key = 'google:' + info.sub; let acc = D.accounts.find(x => x.id === key); if (!acc) { const u = mkUser((info.name || (info.email || '').split('@')[0] || 'google').slice(0, 20)); acc = { id: key, provider: 'google', email: info.email, userId: u.id, createdAt: now() }; D.accounts.push(acc); save(); sync('rank'); }
+      return newSession(userOf(acc.userId)); }
+    bad('404', 404);
+  }
+  return { handle, hub, store, _internals: { M, Q, inMatch, D } };
+}

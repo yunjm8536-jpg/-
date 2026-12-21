@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: byeongi
+    runtime: node
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: DATA_FILE
+        value: /var/data/db.json
+    # 데이터를 보존하려면 유료 플랜의 Disk(mountPath: /var/data)를 추가하세요
