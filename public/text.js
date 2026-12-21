@@ -20,3 +20,18 @@ export function cleanSpec(v, key) { // 스펙 JSON의 문장 필드만 정리 (�
   if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, cleanSpec(x, k)]));
   return v;
 }
+
+// 과목명 정규화: 2022 교육과정 문제집의 과목명을 이 프로그램의 분류로 맞춘다 (수학Ⅰ→대수, 수학Ⅱ→미적분 I, 미적분→미적분 Ⅱ)
+export function normSubject(v) {
+  const raw = String(v ?? '').trim(); if (!raw) return raw;
+  const k = raw.replace(/[\s·_\-()]/g, '').replace(/Ⅱ|II|ⅱ|ii/g, '2').replace(/Ⅰ|I|ⅰ|i/g, '1');
+  if (/^(수학|수)1$/.test(k)) return '대수';
+  if (/^(수학|수)2$/.test(k)) return '미적분 I';
+  if (/^미적분2$/.test(k)) return '미적분 Ⅱ';
+  if (/^미적분1$/.test(k)) return '미적분 I';
+  if (k === '미적분') return '미적분 Ⅱ';
+  if (k === '공통수학1') return '공통수학 1';
+  if (k === '공통수학2') return '공통수학 2';
+  if (k === '확률과통계') return '확률과 통계';
+  return raw;
+}
