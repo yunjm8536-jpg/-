@@ -10,7 +10,7 @@ const rid = () => crypto.randomBytes(8).toString('hex'), now = () => Date.now();
 const scrypt = (pw, salt) => crypto.scryptSync(String(pw), salt, 32).toString('hex');
 const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const SHOP = [{ id: 'frame1', name: '골드 프레임', price: 300, emoji: '🖼️' }, { id: 'badge1', name: '수학왕 뱃지', price: 500, emoji: '🏅' }, { id: 'theme1', name: '다크 테마', price: 200, emoji: '🌙' }, { id: 'hat1', name: '학사모', price: 400, emoji: '🎓' }];
-const tierOf = p => p >= 5000 ? '챌린저' : p >= 3500 ? '마스터' : p >= 2000 ? '다이아몬드' : p >= 1000 ? '플래티넘' : p >= 500 ? '골드' : p >= 200 ? '실버' : '브론즈'; // 브론즈-실버-골드-플래티넘-다이아몬드-마스터-챌린저
+const tierOf=(p,r)=>p>=5000?(r && r<=10?'챌린저':'마스터'):['브론즈','실버','골드','플래티넘','다이아몬드'][Math.floor(p/1000)];
 const BOT = { id: 'bot', username: '연습봇🤖', grade: '-', avatar: '🤖', points: 0, tier: '연습', practice: true };
 
 export function learn(p) { // 관리자 서버의 "학습": 구조화 → 시험 생성 → 검증을 통과해야 학습 완료   ← [외부 LLM 연동 지점: 스펙 자동 구조화]
@@ -45,12 +45,13 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   const sync = topic => hub.broadcast('sync', { topic, at: now() });
 
   // ───────── 공통 헬퍼 ─────────
-  const rankList = () => D.users.filter(u => !u.isAdmin).sort((a, b) => b.points - a.points || b.w - a.w || a.createdAt - b.createdAt);
-  const pub = u => { const x = { ...u }; x.tier = tierOf(u.points); x.winRate = u.w + u.l + u.d ? +(100 * u.w / (u.w + u.l + u.d)).toFixed(2) : 0; x.rank = u.isAdmin ? null : rankList().findIndex(r => r.id === u.id) + 1; return x; };
+  for(const u of D.users) u.rp ??= u.points || 0;
+  const rankList = () => D.users.filter(u => !u.isAdmin).sort((a, b) => b.rp - a.rp || b.w - a.w || a.createdAt - b.createdAt);
+  const pub = u => { const x = { ...u };  x.winRate = u.w + u.l + u.d ? +(100 * u.w / (u.w + u.l + u.d)).toFixed(2) : 0; x.rank = u.isAdmin ? null : rankList().findIndex(r => r.id === u.id) + 1; x.tier=tierOf(u.rp,x.rank); return x; };
   const userOf = id => D.users.find(u => u.id === id);
   const nm = id => userOf(id)?.username || '(탈퇴)';
   const learnedProblems = () => D.problems.filter(p => p.learned);
-  const mkUser = (name, extra = {}) => { const u = { id: rid(), username: String(name || 'user').trim().slice(0, 20) || 'user', grade: '고1', avatar: '🙂', points: 0, w: 0, l: 0, d: 0, items: [], equipped: [], createdAt: now(), ...extra }; D.users.push(u); return u; };
+  const mkUser = (name, extra = {}) => { const u = { id: rid(), username: String(name || 'user').trim().slice(0, 20) || 'user', grade: '고1', avatar: '🙂', points: 0, rp:0, w: 0, l: 0, d: 0, items: [], equipped: [], createdAt: now(), ...extra }; D.users.push(u); return u; };
   const newSession = (u, admin = false) => { const t = crypto.randomBytes(24).toString('hex'); for (const [k, v] of Object.entries(D.sessions)) if (v.exp < now()) delete D.sessions[k]; D.sessions[t] = { userId: u.id, admin, exp: now() + (admin ? O.adminSessionMs : O.sessionMs) }; save(); return { token: t, user: pub(u) }; };
   const normId = s => String(s || '').trim().toLowerCase();
   const checkId = raw => { const id = normId(raw); if (!id) return { ok: false, msg: '' };
@@ -66,9 +67,9 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   const Q = new Map(), M = new Map(), inMatch = new Map(); // Q: subject -> [{uid, t}], M: id -> match, inMatch: uid -> matchId
   const toMatch = (m, e, d) => m.ids.forEach(i => i !== 'bot' && hub.emitTo(i, e, d));
   const after = (m, ms, f) => { const t = setTimeout(() => { if (!m.ended) f(); }, ms); t.unref?.(); m.timers.push(t); return t; };
-  const roundPayload = m => ({ round: m.round, body: m.cur.v.body, figure: m.cur.v.figure, deadline: m.cur.deadline, score: { ...m.score } });
-  function startMatch(subject, ids, practice) {
-    const m = { id: rid(), subject, ids, practice, score: Object.fromEntries(ids.map(i => [i, 0])), round: 0, cur: null, ended: false, timers: [] };
+  const roundPayload = m => ({ choices:m.cur.choices,locked:m.cur.locked,used:m.cur.used, round: m.round, body: m.cur.v.body, figure: m.cur.v.figure, deadline: m.cur.deadline, score: { ...m.score } });
+  function startMatch(key, ids, practice) { const [subject,mc]=JSON.parse(key);
+    const m = { id: rid(), mc, subject, ids, practice, score: Object.fromEntries(ids.map(i => [i, 0])), round: 0, cur: null, ended: false, timers: [] };
     M.set(m.id, m); ids.forEach(i => i !== 'bot' && inMatch.set(i, m.id));
     m.players = ids.map(i => i === 'bot' ? BOT : pub(userOf(i)));
     toMatch(m, 'battle:start', { players: m.players, practice }); after(m, O.startDelay, () => nextRound(m));
@@ -77,9 +78,10 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
     const pool = learnedProblems().filter(p => p.subject === m.subject); let v = null;
     for (let i = 0; i < 6 && !v && pool.length; i++) { try { v = generateVariant(pool[Math.floor(Math.random() * pool.length)], { type: '유사 변형' }); } catch { } }
     if (!v) { toMatch(m, 'battle:error', '문제를 생성하지 못해 대결을 종료합니다'); return finish(m, null, { silent: true }); }
-    m.round++; m.cur = { v, solved: false, deadline: now() + O.roundMs };
+    m.round++; m.cur = { used:[],locked:null,v, solved: false, deadline: now() + O.roundMs };
+    if(m.mc){const c=m.cur,n=Number(v.answerValue),k=Math.floor(Math.random()*5); c.correct=k; c.choices=Array.from({length:5},(_,i)=>String(+(n+(i-k)*Math.max(1,Math.floor(Math.abs(n)/10))).toPrecision(14))); c.choices[k]=String(+n.toPrecision(14));}
     toMatch(m, 'battle:round', roundPayload(m)); m.cur.timer = after(m, O.roundMs, () => endRound(m, null));
-    if (m.practice && Math.random() < 0.5) after(m, 8000 + Math.random() * 40000, () => endRound(m, 'bot'));
+    if (m.practice && !m.mc && Math.random() < 0.5) after(m, 8000 + Math.random() * 40000, () => endRound(m, 'bot'));
   }
   function endRound(m, winner) {
     if (!m.cur || m.cur.solved) return; m.cur.solved = true; clearTimeout(m.cur.timer); if (winner) m.score[winner]++;
@@ -88,22 +90,27 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   }
   function finish(m, winner, { silent = false } = {}) {
     if (m.ended) return; m.ended = true; m.timers.forEach(clearTimeout); M.delete(m.id); m.ids.forEach(i => inMatch.get(i) === m.id && inMatch.delete(i));
-    if (!m.practice && !silent) { for (const i of m.ids) { const u = userOf(i); if (!u) continue; if (!winner) u.d++; else if (winner === i) { u.w++; u.points += 100; } else u.l++; } save(); sync('rank'); }
+    if (!m.practice && !silent) { for (const i of m.ids) { const u = userOf(i); if (!u) continue; if (!winner) u.d++; else if (winner === i) { u.w++; u.points += 100; u.rp+=100; } else {u.l++;u.rp=Math.max(0,u.rp-50);} } save(); sync('rank'); }
     if (!silent) m.ids.forEach(i => { if (i === 'bot') return; hub.emitTo(i, 'battle:end', { winner, reward: !m.practice && winner === i ? 100 : 0, practice: m.practice }); });
   }
   function leave(uid) { for (const [s, arr] of Q) { const k = arr.filter(x => { if (x.uid === uid) { clearTimeout(x.t); return false; } return true; }); k.length ? Q.set(s, k) : Q.delete(s); }
     const m = M.get(inMatch.get(uid)); if (m) { const other = m.ids.find(i => i !== uid); finish(m, m.practice ? null : other); } }
   function disconnected(uid) { const t = setTimeout(() => { if (!conns.has(uid)) leave(uid); }, O.graceMs); t.unref?.(); }
   function resume(uid) { const m = M.get(inMatch.get(uid)); if (!m) return; hub.emitTo(uid, 'battle:start', { players: m.players, practice: m.practice }); if (m.cur && !m.cur.solved) hub.emitTo(uid, 'battle:round', roundPayload(m)); }
-  function matchReq(uid, subject) {
+  function matchReq(uid, subject,mc) {
     if (inMatch.has(uid)) bad('이미 진행 중인 대결이 있습니다'); if (!learnedProblems().some(p => p.subject === subject)) bad('해당 과목에 학습된 문제가 없습니다');
-    leave(uid); const arr = Q.get(subject) || []; const other = arr.find(x => x.uid !== uid);
+    subject=JSON.stringify([subject,mc]); leave(uid); const arr = Q.get(subject) || []; const other = arr.find(x => x.uid !== uid);
     if (other) { clearTimeout(other.t); Q.set(subject, arr.filter(x => x !== other)); return startMatch(subject, [other.uid, uid], false); }
     const ent = { uid, t: null }; ent.t = setTimeout(() => { Q.set(subject, (Q.get(subject) || []).filter(x => x !== ent)); if (conns.has(uid) && !inMatch.has(uid)) startMatch(subject, [uid, 'bot'], true); }, O.botWaitMs); ent.t.unref?.();
     Q.set(subject, [...arr, ent]); hub.emitTo(uid, 'battle:waiting', { botAfterMs: O.botWaitMs });
   }
-  function answerReq(uid, answer) { const m = M.get(inMatch.get(uid)); if (!m?.cur || m.cur.solved) return;
-    if (sameAnswer(String(answer ?? ''), String(m.cur.v.answer))) endRound(m, uid); else hub.emitTo(uid, 'battle:wrong', {}); }
+  function answerReq(uid, answer,round) { const m = M.get(inMatch.get(uid)); if (!m?.cur || m.cur.solved) return;
+    const c=m.cur;if(round!=null&&round!==m.round)return;
+    if(m.mc){if(round!==m.round||c.locked===uid||!Number.isInteger(answer)||answer<0||answer>4||c.used.includes(answer))return;
+      if(answer===c.correct)return endRound(m,uid);c.used.push(answer); c.locked=uid;
+      const notify=()=>toMatch(m,'battle:turn',{locked:c.locked,used:c.used});notify();
+      if(m.practice)after(m,1600,()=>{if(m.cur!==c||c.solved)return;const i=c.choices.findIndex((_,j)=>j!==c.correct&&!c.used.includes(j));if(i<0||Math.random()<.25)return endRound(m,'bot');c.used.push(i);c.locked='bot';notify()});return;}
+    if (sameAnswer(String(answer ?? ''), String(m.cur.v.answerValue)) || String(answer)===String(c.v.answer)) endRound(m, uid); else hub.emitTo(uid, 'battle:wrong', {}); }
 
   // ───────── HTTP API ─────────
   async function handle({ method = 'GET', path: p, query = {}, body = {}, headers = {}, ip = '?' }) {
@@ -120,7 +127,7 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
     // ── 관리자 전용: 문제 입력·학습 ──
     if (k === 'admin') { if (!ss.admin || !me.isAdmin) bad('Forbidden: 관리자 권한이 필요합니다', 403); return adminRoute(method, s, b); }
     if (k === 'me') { if (method === 'PUT') { for (const f of ['username', 'grade', 'avatar']) if (b[f]) me[f] = String(b[f]).slice(0, 20); save(); sync('rank'); } return pub(me); }
-    if (k === 'rank') { const lim = Math.min(100, +q.limit || 20), all = rankList(); return { top: all.slice(0, lim).map((u, i) => ({ rank: i + 1, id: u.id, username: u.username, avatar: u.avatar, equipped: u.equipped, tier: tierOf(u.points), points: u.points, w: u.w, l: u.l, d: u.d })), total: all.length, me: me.isAdmin ? null : all.findIndex(u => u.id === me.id) + 1 }; }
+    if (k === 'rank') { const lim = Math.min(100, +q.limit || 20), all = rankList(); return { top: all.slice(0, lim).map((u, i) => ({ rank: i + 1, id: u.id, username: u.username, avatar: u.avatar, equipped: u.equipped, tier: tierOf(u.rp,i+1), rp:u.rp, points: u.points, w: u.w, l: u.l, d: u.d })), total: all.length, me: me.isAdmin ? null : all.findIndex(u => u.id === me.id) + 1 }; }
     if (k === 'problems') { if (method !== 'GET') bad('Forbidden: 문제 입력·학습은 관리자 서버(관리자 로그인)에서만 가능합니다', 403);
       if (s[2] === 'preview') { const x = learnedProblems().find(v => v.id === s[1]); if (!x) bad('학습된 문제가 없습니다', 404); return previewOriginal(x, q.option); }
       if (s[2] === 'spec') { const x = learnedProblems().find(v => v.id === s[1]); if (!x) bad('학습된 문제가 없습니다', 404); const { learnReport, ...sp } = x; return sp; }
@@ -138,7 +145,7 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
     if (k === 'shop') { if (!s[1]) return SHOP; const it = SHOP.find(i => i.id === b.itemId);
       if (s[1] === 'buy') { if (!it) bad('없는 아이템'); if (me.items.includes(it.id)) bad('이미 보유'); if (me.points < it.price) bad('포인트 부족'); me.points -= it.price; me.items.push(it.id); sync('rank'); }
       else { if (!me.items.includes(b.itemId)) bad('미보유'); const i = me.equipped.indexOf(b.itemId); i < 0 ? me.equipped.push(b.itemId) : me.equipped.splice(i, 1); } save(); return pub(me); }
-    if (k === 'battle') { if (s[1] === 'match') matchReq(me.id, String(b.subject || '')); else if (s[1] === 'answer') answerReq(me.id, b.answer); else if (s[1] === 'leave') leave(me.id); else bad('404', 404); return { ok: true }; }
+    if (k === 'battle') { if (s[1] === 'match') matchReq(me.id, String(b.subject || ''),b.mode==='mc'); else if (s[1] === 'answer') answerReq(me.id, b.answer,b.round); else if (s[1] === 'leave') leave(me.id); else bad('404', 404); return { ok: true }; }
     bad('404', 404);
   }
   function posts(method, s, b, me) {
