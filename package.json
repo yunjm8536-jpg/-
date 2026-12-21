@@ -1,0 +1,10 @@
+{
+  "name": "byeongi-server",
+  "version": "1.0.0",
+  "description": "변기(RE:MATH) 실시간 공유 서버 — 계정·문제 공유·게시판·랭킹·1v1 대결",
+  "type": "module",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "test": "node test/test.mjs" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "mathjs": "^13.0.0" }
+}
