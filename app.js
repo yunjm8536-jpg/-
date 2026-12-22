@@ -9,7 +9,7 @@ const bad = (m, s = 400) => { throw new HttpError(s, m); };
 const rid = () => crypto.randomBytes(8).toString('hex'), now = () => Date.now();
 const scrypt = (pw, salt) => crypto.scryptSync(String(pw), salt, 32).toString('hex');
 const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
-const SHOP = [{ id: 'frame1', name: '골드 프레임', price: 300, emoji: '🖼️' }, { id: 'badge1', name: '수학왕 뱃지', price: 500, emoji: '🏅' }, { id: 'theme1', name: '다크 테마', price: 200, emoji: '🌙' }, { id: 'hat1', name: '학사모', price: 400, emoji: '🎓' }];
+const SHOP=[{"id": "title0", "name": "수학 새싹", "emoji": "+", "price": 300, "grade": "일반", "color": "#606b79", "desc": "첫 문제 풀이 완료"}, {"id": "title1", "name": "오답 수집가", "emoji": "×", "price": 300, "grade": "일반", "color": "#606b79", "desc": "오답노트 10개 작성"}, {"id": "title2", "name": "개념 탐험가", "emoji": "√", "price": 700, "grade": "고급", "color": "#39825a", "desc": "개념 강의 20개 수강"}, {"id": "title3", "name": "개근 수학러", "emoji": "7", "price": 700, "grade": "고급", "color": "#39825a", "desc": "7일 연속 학습"}, {"id": "title4", "name": "연산 머신", "emoji": "Σ", "price": 700, "grade": "고급", "color": "#39825a", "desc": "연산 100문제 5분 내 정답"}, {"id": "title5", "name": "실수 제로", "emoji": "=", "price": 1200, "grade": "희귀", "color": "#435fd0", "desc": "50문제 연속 정답"}, {"id": "title6", "name": "킬러 문항 헌터", "emoji": "!", "price": 1200, "grade": "희귀", "color": "#435fd0", "desc": "최고 난이도 문제 30개 해결"}, {"id": "title7", "name": "확률의 지배자", "emoji": "%", "price": 1200, "grade": "희귀", "color": "#435fd0", "desc": "확률과 통계 단원 만점"}, {"id": "title8", "name": "미적분 정복자", "emoji": "∫", "price": 2500, "grade": "영웅", "color": "#6841c5", "desc": "미적분 전 단원 마스터"}, {"id": "title9", "name": "허수의 신", "emoji": "i", "price": 2500, "grade": "영웅", "color": "#6841c5", "desc": "복소수 단원 만점"}, {"id": "title10", "name": "만점 사냥꾼", "emoji": "100", "price": 2500, "grade": "영웅", "color": "#6841c5", "desc": "모의고사 만점 달성"}, {"id": "title11", "name": "현역 합격자", "emoji": "✓", "price": 5000, "grade": "전설", "color": "#a77729", "desc": "목표 대학 합격 인증"}, {"id": "title12", "name": "수학의 신", "emoji": "π", "price": 5000, "grade": "전설", "color": "#a77729", "desc": "모든 칭호 획득"}];
 const tierOf=(p,r)=>p>=5000?(r && r<=10?'챌린저':'마스터'):['브론즈','실버','골드','플래티넘','다이아몬드'][Math.floor(p/1000)];
 const BOT = { id: 'bot', username: '연습봇🤖', grade: '-', avatar: '🤖', points: 0, tier: '연습', practice: true };
 
@@ -28,6 +28,7 @@ export function learn(p) { // 관리자 서버의 "학습": 구조화 → 시험
 export function createApp({ store, env = process.env, fetchFn = globalThis.fetch, opts = {} } = {}) {
   const O = { roundMs: 90000, nextDelay: 3000, startDelay: 1500, botWaitMs: 30000, graceMs: 20000, sessionMs: 30 * 864e5, adminSessionMs: 12 * 36e5, ...opts };
   const D = store.data, save = () => store.save();
+  for(const user of D.users){user.equipped=(user.equipped||[]).filter(id=>SHOP.some(t=>t.id===id)).slice(0,1)}
   const ADMIN = { id: (env.ADMIN_ID || DEFAULT_ADMIN.id).toLowerCase(), salt: DEFAULT_ADMIN.salt, hash: env.ADMIN_PASSWORD ? scrypt(env.ADMIN_PASSWORD, DEFAULT_ADMIN.salt) : DEFAULT_ADMIN.hash };
   let mig = false; for (const p of D.problems) { const n = normSubject(p.subject); if (n !== p.subject) { p.subject = n; mig = true; } } if (mig) store.save(true); // 이미 저장된 문제의 과목명도 새 분류로 정리
   // 최초 실행: 예시 문제 적재
@@ -120,12 +121,14 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   async function route(method, path, q, b, headers, ip) {
     const s = path.replace(/^\/api\/?/, '').split('/').filter(Boolean), k = s[0];
     if (k === 'health') return { ok: true, online: hub.online() };
-    if (k === 'config') return {};
+    if(k==='config')return {notice:D.notice||''};
     if (k === 'auth') return authRoute(method, s, q, b, headers, ip);
     const tok = (headers.authorization || '').replace(/^Bearer /i, '') || q.token || ''; const ss = D.sessions[tok];
     if (!ss || ss.exp < now()) bad('로그인이 필요합니다', 401); const me = userOf(ss.userId); if (!me) bad('로그인이 필요합니다', 401);
     // ── 관리자 전용: 문제 입력·학습 ──
     if (k === 'admin') { if (!ss.admin || !me.isAdmin) bad('Forbidden: 관리자 권한이 필요합니다', 403); return adminRoute(method, s, b); }
+    if(k==='grade'&&method==='POST'){if(!Array.isArray(b.rows)||b.rows.length>50)bad('문항 수 오류');return b.rows.map(({id,value})=>{const x=D.archive.find(z=>z.userId===me.id&&z.id===id);if(!x)return null;const a=String(value??'').trim().replaceAll('π','pi').replaceAll('×','*').replaceAll('÷','/').replaceAll('−','-');if(!a||a.length>80)return false;return a===String(x.answer).trim()||(/^[0-9+*/(). \-]+$/.test(a.replace(/sqrt|pi/g,''))&&sameAnswer(a,x.answer))})}
+    if(k==='notice' &&method==='PUT'){if(!ss.admin||!me.isAdmin)bad('관리자 전용',403);D.notice=String(b.text||'').replace(/[\r\n]/g,' ').slice(0,120);save();return D.notice}
     if (k === 'me') { if (method === 'PUT') { for (const f of ['username', 'grade', 'avatar']) if (b[f]) me[f] = String(b[f]).slice(0, 20); save(); sync('rank'); } return pub(me); }
     if (k === 'rank') { const lim = Math.min(100, +q.limit || 20), all = rankList(); return { top: all.slice(0, lim).map((u, i) => ({ rank: i + 1, id: u.id, username: u.username, avatar: u.avatar, equipped: u.equipped, tier: tierOf(u.rp,i+1), rp:u.rp, points: u.points, w: u.w, l: u.l, d: u.d })), total: all.length, me: me.isAdmin ? null : all.findIndex(u => u.id === me.id) + 1 }; }
     if (k === 'problems') { if (method !== 'GET') bad('Forbidden: 문제 입력·학습은 관리자 서버(관리자 로그인)에서만 가능합니다', 403);
@@ -144,14 +147,14 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
     if (k === 'posts') return posts(method, s, b, me);
     if (k === 'shop') { if (!s[1]) return SHOP; const it = SHOP.find(i => i.id === b.itemId);
       if (s[1] === 'buy') { if (!it) bad('없는 아이템'); if (me.items.includes(it.id)) bad('이미 보유'); if (me.points < it.price) bad('포인트 부족'); me.points -= it.price; me.items.push(it.id); sync('rank'); }
-      else { if (!me.items.includes(b.itemId)) bad('미보유'); const i = me.equipped.indexOf(b.itemId); i < 0 ? me.equipped.push(b.itemId) : me.equipped.splice(i, 1); } save(); return pub(me); }
+      else { if (!it||!me.items.includes(b.itemId)) bad('미보유'); const i = me.equipped.indexOf(b.itemId); me.equipped=i<0?[it.id]:[];sync('rank'); } save(); return pub(me); }
     if (k === 'battle') { if (s[1] === 'match') matchReq(me.id, String(b.subject || ''),b.mode==='mc'); else if (s[1] === 'answer') answerReq(me.id, b.answer,b.round); else if (s[1] === 'leave') leave(me.id); else bad('404', 404); return { ok: true }; }
     bad('404', 404);
   }
   function posts(method, s, b, me) {
     const P = D.posts, find = id => P.find(x => x.id === id) || bad('게시글이 없습니다', 404), clip = (t, n) => String(t ?? '').slice(0, n);
-    if (!s[1]) { if (method === 'GET') return P.map(p => ({ id: p.id, title: p.title, author: nm(p.userId), createdAt: p.createdAt, views: p.views, likes: p.likes.length, comments: p.comments.length, edited: !!p.editedAt })).reverse();
-      if (!clip(b.title, 100).trim()) bad('제목을 입력하세요'); const p = { id: rid(), userId: me.id, title: clip(b.title, 100), content: clip(b.content, 5000), createdAt: now(), views: 0, likes: [], comments: [] }; P.push(p); save(); sync('board'); return p; }
+    if (!s[1]) { if (method === 'GET') return P.map(p => ({ id: p.id, title: (p.file?'📎 ':'')+p.title, author: nm(p.userId), createdAt: p.createdAt, views: p.views, likes: p.likes.length, comments: p.comments.length, edited: !!p.editedAt })).reverse();
+      if (!clip(b.title, 100).trim()) bad('제목을 입력하세요'); let file=null;if(b.file){const {data,name}=b.file;if(typeof data!=='string'||data.length>14000000)bad('10MB 이하만 가능합니다');const m=data.match(/^data:(application\/pdf|image\/(?:png|jpeg|webp));base64,/);if(!m)bad('파일 형식 오류');const buf=Buffer.from(data.slice(m[0].length),'base64');if(buf.length>10485760||!buf.toString('hex',0,12).startsWith({'application/pdf':'255044462d','image/png':'89504e470d0a1a0a','image/jpeg':'ffd8ff','image/webp':'52494646'}[m[1]]))bad('첨부 파일 오류');file={name:String(name).slice(0,100),data:m[0]+buf.toString('base64')}}const p = { file,id: rid(), userId: me.id, title: clip(b.title, 100), content: clip(b.content, 5000), createdAt: now(), views: 0, likes: [], comments: [] }; P.push(p); save(); sync('board'); return p; }
     const p = find(s[1]);
     if (s[2] === 'comments') { if (!clip(b.text, 500).trim()) bad('댓글을 입력하세요'); p.comments.push({ id: rid(), userId: me.id, text: clip(b.text, 500), createdAt: now() }); save(); sync('board'); return {}; }
     if (s[2] === 'like') { const i = p.likes.indexOf(me.id); i < 0 ? p.likes.push(me.id) : p.likes.splice(i, 1); save(); sync('board'); return { likes: p.likes.length }; }

@@ -29,7 +29,7 @@ export function createServer(app, { env = process.env } = {}) {
         const out = await r.text(); res.writeHead(r.status, cors({ 'Content-Type': r.headers.get('content-type') || 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })); return res.end(out);
       }
       if (p.startsWith('/api/')) {
-        let body = {}; if (req.method === 'POST' || req.method === 'PUT') { const t = await readBody(req); if (t) { try { body = JSON.parse(t); } catch { return json(res, 400, { error: 'JSON 형식 오류' }); } } }
+        let body = {}; if (req.method === 'POST' || req.method === 'PUT') { const t = await readBody(req,req.url.split("?")[0]==="/api/posts"?15e6:2e6); if (t) { try { body = JSON.parse(t); } catch { return json(res, 400, { error: 'JSON 형식 오류' }); } } }
         const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '?').split(',')[0].trim();
         const r = await app.handle({ method: req.method, path: p, query: q, body, headers: req.headers, ip }); return json(res, r.status, r.body);
       }
