@@ -5,6 +5,7 @@ import { checkOriginal, lintHardcoded, generateVariant, sameAnswer, previewOrigi
 const readJson = f => JSON.parse(fs.readFileSync(new URL(f, import.meta.url), 'utf8'));
 const DEFAULT_ADMIN = { id: 'admin-mathteacher123', salt: 'b7e1d94c2a6f80c35d1e49a7f2b06c88', hash: 'de5f6bea7f4dafb13ec98fa05409f908f7262056953407f3d0f20dfc6eda071b' }; // 비밀번호 원문은 저장하지 않는다(scrypt). 운영에서는 ADMIN_PASSWORD 환경변수로 교체 권장
 export class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const sniff = buf => buf.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : buf.length > 8 && buf.toString('hex', 0, 8) === '89504e470d0a1a0a' ? 'image/png' : buf.length > 3 && buf.toString('hex', 0, 3) === 'ffd8ff' ? 'image/jpeg' : buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : null;
 const bad = (m, s = 400) => { throw new HttpError(s, m); };
 const rid = () => crypto.randomBytes(8).toString('hex'), now = () => Date.now();
 const scrypt = (pw, salt) => crypto.scryptSync(String(pw), salt, 32).toString('hex');
@@ -29,6 +30,56 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   const O = { roundMs: 90000, nextDelay: 3000, startDelay: 1500, botWaitMs: 30000, graceMs: 20000, sessionMs: 30 * 864e5, adminSessionMs: 12 * 36e5, ...opts };
   const D = store.data, save = () => store.save();
   for(const user of D.users){user.equipped=(user.equipped||[]).filter(id=>SHOP.some(t=>t.id===id)).slice(0,1)}
+  // ───────── 백업·복원 / 패치 노트 ─────────
+  const BUILTIN_NOTES = [
+    { id: 'v03', title: '업데이트 03 · 칭호 상점과 모의시험', createdAt: Date.parse('2026-12-21'), body: '· 상점이 칭호 13종(일반 300 / 고급 700 / 희귀 1200 / 영웅 2500 / 전설 5000 PT)으로 바뀌었습니다. 프로필에서 착용할 수 있습니다.\n· 문제 아카이브에서 저장한 문제로 50분 모의시험을 보고 자동 채점을 받을 수 있습니다.\n· 게시판에 PDF·이미지를 첨부할 수 있습니다.' },
+    { id: 'v04', title: '업데이트 04 · 안내 개편과 데이터 백업', createdAt: Date.parse('2026-12-22'), body: '· 모든 회원이 관리자 안내와 패치 노트를 볼 수 있습니다. 새 패치 노트가 있으면 NEW 표시가 나타납니다.\n· 게시판 첨부 업로드를 개선했습니다. 파일 종류를 내용으로 확인하므로 PDF가 인식되지 않던 문제가 줄어듭니다.\n· 관리자 화면에 데이터 백업·복원 기능이 생겼습니다.' }
+  ];
+  const normalize = () => {
+    for (const u of D.users) { u.points = +u.points || 0; u.rp = +u.rp >= 0 && u.rp !== null && u.rp !== undefined && u.rp !== '' ? +u.rp : u.points; if (!Array.isArray(u.items)) u.items = []; u.equipped = (Array.isArray(u.equipped) ? u.equipped : []).filter(id => SHOP.some(t => t.id === id)).slice(0, 1); for (const k of ['w', 'l', 'd']) u[k] = +u[k] || 0; }
+    for (const p of D.problems) p.subject = normSubject(p.subject);
+    if (typeof D.notice !== 'string') D.notice = '';
+    if (!Array.isArray(D.hiddenNotes)) D.hiddenNotes = [];
+    if (!Array.isArray(D.patchNotes)) D.patchNotes = [];
+    for (const n of BUILTIN_NOTES) if (!D.patchNotes.some(x => x.id === n.id) && !D.hiddenNotes.includes(n.id)) D.patchNotes.push({ ...n });
+    D.patchNotes.sort((a, b) => b.createdAt - a.createdAt);
+  };
+  normalize(); store.save(true);
+  const makeBackup = () => {
+    const users = D.users.filter(u => !u.isAdmin), ids = new Set(users.map(u => u.id));
+    const data = { problems: D.problems, users, accounts: D.accounts.filter(a => a.provider !== 'admin' && ids.has(a.userId)), archive: D.archive.filter(a => ids.has(a.userId)), posts: D.posts, notice: D.notice, patchNotes: D.patchNotes, hiddenNotes: D.hiddenNotes };
+    return { format: 'remath-backup', version: 1, createdAt: now(), counts: { problems: data.problems.length, users: users.length, accounts: data.accounts.length, archive: data.archive.length, posts: data.posts.length }, data };
+  };
+  const restoreBackup = b => {
+    const bk = b?.backup, mode = b?.mode === 'replace' ? 'replace' : 'merge';
+    if (!bk || bk.version!==1 || bk.format !== 'remath-backup' || !bk.data || typeof bk.data !== 'object') bad('변기 백업 파일이 아닙니다');
+    const d = bk.data, list = k => { const v = d[k]; if (!Array.isArray(v) || v.some(x => !x || typeof x !== 'object' || Array.isArray(x) || typeof x.id !== 'string' || !x.id)) bad(`백업 파일이 손상되었습니다 (${k})`); return v; };
+    const problems = list('problems'), users = list('users').filter(u => !u.isAdmin), accounts = list('accounts').filter(a => a.provider !== 'admin'), archive = list('archive'), posts = list('posts');
+    if (users.some(u => typeof u.username !== 'string')) bad('백업 파일이 손상되었습니다 (users)');
+    if (accounts.some(a => typeof a.userId !== 'string' || (a.provider === 'local' && (typeof a.salt !== 'string' || typeof a.hash !== 'string')))) bad('백업 파일이 손상되었습니다 (accounts)');
+    if (problems.some(p => typeof p.subject !== 'string')) bad('백업 파일이 손상되었습니다 (problems)');
+    if(users.some(u=>D.users.some(x=>x.isAdmin&&x.id===u.id))||accounts.some(a=>a.id.toLowerCase()===ADMIN.id.toLowerCase()))bad('관리자 계정 충돌');
+    if (store.file) { store.flush(); if (fs.existsSync(store.file)) fs.copyFileSync(store.file, store.file + '.before-restore-' + now()); } // 복원 직전 상태 보관
+    const admins = D.users.filter(u => u.isAdmin), adminAcc = D.accounts.filter(a => a.provider === 'admin'), skipped = { users: 0, accounts: 0, problems: 0, posts: 0, archive: 0 };
+    let U, A, P, R, X;
+    if (mode === 'replace') { U = users; A = accounts.filter(a => users.some(u => u.id === a.userId)); P = problems; R = posts; X = archive; }
+    else {
+      const have = new Set(D.accounts.map(a => String(a.id).toLowerCase())), haveU = new Set(D.users.map(u => u.id));
+      A = []; const okU = new Set(); for (const a of accounts) { const k = String(a.id).toLowerCase(); if (haveU.has(a.userId) || have.has(k) || !users.some(u => u.id === a.userId)) { skipped.accounts++; continue; } have.add(k); A.push(a); okU.add(a.userId); }
+      U = users.filter(u => !haveU.has(u.id) && okU.has(u.id)); skipped.users = users.length - U.length;
+      P = problems.filter(p => !D.problems.some(x => x.id === p.id)); skipped.problems = problems.length - P.length;
+      R = posts.filter(p => !D.posts.some(x => x.id === p.id)); skipped.posts = posts.length - R.length;
+      X = archive.filter(p => !D.archive.some(x => x.id === p.id)); skipped.archive = archive.length - X.length;
+    }
+    if (mode === 'replace') { D.users = [...admins, ...U]; D.accounts = [...adminAcc, ...A]; D.problems = [...P]; D.posts = [...R]; D.archive = [...X]; }
+    else { D.users.push(...U); D.accounts.push(...A); D.problems.push(...P); D.posts.push(...R); D.archive.push(...X); }
+    const ids = new Set(D.users.map(u => u.id)); D.archive = D.archive.filter(a => ids.has(a.userId)); // 주인 없는 데이터는 제외
+    if (typeof d.notice === 'string' && (mode === 'replace' || !D.notice)) D.notice = d.notice.slice(0, 120);
+    if (Array.isArray(d.hiddenNotes) && mode === 'replace') D.hiddenNotes = d.hiddenNotes.filter(x => typeof x === 'string');
+    if (Array.isArray(d.patchNotes)) { const clean = d.patchNotes.filter(n => n && typeof n.id === 'string' && typeof n.title === 'string' && typeof n.body === 'string' && Number.isFinite(+n.createdAt)).map(n => ({ id: n.id, title: n.title.slice(0, 60), body: n.body.slice(0, 3000), createdAt: +n.createdAt })); D.patchNotes = mode === 'replace' ? clean : [...D.patchNotes, ...clean.filter(n => !D.patchNotes.some(x => x.id === n.id))]; }
+    normalize(); store.save(true); for (const t of ['problems', 'board', 'rank', 'config']) sync(t);
+    return { ok: true, mode, restored: { problems: P.length, users: U.length, accounts: A.length, posts: R.length, archive: X.length }, skipped };
+  };
   const ADMIN = { id: (env.ADMIN_ID || DEFAULT_ADMIN.id).toLowerCase(), salt: DEFAULT_ADMIN.salt, hash: env.ADMIN_PASSWORD ? scrypt(env.ADMIN_PASSWORD, DEFAULT_ADMIN.salt) : DEFAULT_ADMIN.hash };
   let mig = false; for (const p of D.problems) { const n = normSubject(p.subject); if (n !== p.subject) { p.subject = n; mig = true; } } if (mig) store.save(true); // 이미 저장된 문제의 과목명도 새 분류로 정리
   // 최초 실행: 예시 문제 적재
@@ -121,14 +172,18 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   async function route(method, path, q, b, headers, ip) {
     const s = path.replace(/^\/api\/?/, '').split('/').filter(Boolean), k = s[0];
     if (k === 'health') return { ok: true, online: hub.online() };
-    if(k==='config')return {notice:D.notice||''};
+    if(k==='config')return {notice:D.notice||'',patchNotes:D.patchNotes};
     if (k === 'auth') return authRoute(method, s, q, b, headers, ip);
     const tok = (headers.authorization || '').replace(/^Bearer /i, '') || q.token || ''; const ss = D.sessions[tok];
     if (!ss || ss.exp < now()) bad('로그인이 필요합니다', 401); const me = userOf(ss.userId); if (!me) bad('로그인이 필요합니다', 401);
     // ── 관리자 전용: 문제 입력·학습 ──
     if (k === 'admin') { if (!ss.admin || !me.isAdmin) bad('Forbidden: 관리자 권한이 필요합니다', 403); return adminRoute(method, s, b); }
     if(k==='grade'&&method==='POST'){if(!Array.isArray(b.rows)||b.rows.length>50)bad('문항 수 오류');return b.rows.map(({id,value})=>{const x=D.archive.find(z=>z.userId===me.id&&z.id===id);if(!x)return null;const a=String(value??'').trim().replaceAll('π','pi').replaceAll('×','*').replaceAll('÷','/').replaceAll('−','-');if(!a||a.length>80)return false;return a===String(x.answer).trim()||(/^[0-9+*/(). \-]+$/.test(a.replace(/sqrt|pi/g,''))&&sameAnswer(a,x.answer))})}
-    if(k==='notice' &&method==='PUT'){if(!ss.admin||!me.isAdmin)bad('관리자 전용',403);D.notice=String(b.text||'').replace(/[\r\n]/g,' ').slice(0,120);save();return D.notice}
+    if(k==='notice'&&method==='PUT'){if(!ss.admin||!me.isAdmin)bad('관리자 전용',403);D.notice=String(b.text??'').replace(/[\r\n]/g,' ').slice(0,120);save();sync('config');return D.notice}
+    if(k==='patchnotes'){if(!ss.admin||!me.isAdmin)bad('관리자 전용',403);
+      if(method==='POST'){const title=String(b.title??'').trim().slice(0,60),body=String(b.body??'').trim().slice(0,3000);if(!title||!body)bad('제목과 내용을 입력하세요');D.patchNotes=[{id:rid(),title,body,createdAt:now()},...D.patchNotes].slice(0,30);save();sync('config');return D.patchNotes}
+      if(method==='DELETE'){const id=s[1];D.patchNotes=D.patchNotes.filter(x=>x.id!==id);if(!D.hiddenNotes.includes(id))D.hiddenNotes.push(id);save();sync('config');return D.patchNotes}
+      bad('허용되지 않은 요청',405)}
     if (k === 'me') { if (method === 'PUT') { for (const f of ['username', 'grade', 'avatar']) if (b[f]) me[f] = String(b[f]).slice(0, 20); save(); sync('rank'); } return pub(me); }
     if (k === 'rank') { const lim = Math.min(100, +q.limit || 20), all = rankList(); return { top: all.slice(0, lim).map((u, i) => ({ rank: i + 1, id: u.id, username: u.username, avatar: u.avatar, equipped: u.equipped, tier: tierOf(u.rp,i+1), rp:u.rp, points: u.points, w: u.w, l: u.l, d: u.d })), total: all.length, me: me.isAdmin ? null : all.findIndex(u => u.id === me.id) + 1 }; }
     if (k === 'problems') { if (method !== 'GET') bad('Forbidden: 문제 입력·학습은 관리자 서버(관리자 로그인)에서만 가능합니다', 403);
@@ -154,7 +209,8 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
   function posts(method, s, b, me) {
     const P = D.posts, find = id => P.find(x => x.id === id) || bad('게시글이 없습니다', 404), clip = (t, n) => String(t ?? '').slice(0, n);
     if (!s[1]) { if (method === 'GET') return P.map(p => ({ id: p.id, title: (p.file?'📎 ':'')+p.title, author: nm(p.userId), createdAt: p.createdAt, views: p.views, likes: p.likes.length, comments: p.comments.length, edited: !!p.editedAt })).reverse();
-      if (!clip(b.title, 100).trim()) bad('제목을 입력하세요'); let file=null;if(b.file){const {data,name}=b.file;if(typeof data!=='string'||data.length>14000000)bad('10MB 이하만 가능합니다');const m=data.match(/^data:(application\/pdf|image\/(?:png|jpeg|webp));base64,/);if(!m)bad('파일 형식 오류');const buf=Buffer.from(data.slice(m[0].length),'base64');if(buf.length>10485760||!buf.toString('hex',0,12).startsWith({'application/pdf':'255044462d','image/png':'89504e470d0a1a0a','image/jpeg':'ffd8ff','image/webp':'52494646'}[m[1]]))bad('첨부 파일 오류');file={name:String(name).slice(0,100),data:m[0]+buf.toString('base64')}}const p = { file,id: rid(), userId: me.id, title: clip(b.title, 100), content: clip(b.content, 5000), createdAt: now(), views: 0, likes: [], comments: [] }; P.push(p); save(); sync('board'); return p; }
+      if (!clip(b.title, 100).trim()) bad('제목을 입력하세요'); let file=null;if(b.file){const {data,name}=b.file;if(typeof data!=='string'||data.length>14500000)bad('10MB 이하만 가능합니다');const m=data.match(/^data:[^,;]*(?:;[^,]*)?;base64,/);if(!m)bad('파일 형식 오류');const buf=Buffer.from(data.slice(m[0].length),'base64'),mime=sniff(buf);if(buf.length>10485760)bad('10MB 이하만 가능합니다');if(!mime)bad('PDF, JPG, PNG, WebP 파일만 올릴 수 있습니다');file={name:String(name||'첨부').replace(/[\\/:*?"<>|\r\n]/g,'_').slice(0,100),data:'data:'+mime+';base64,'+buf.toString('base64')}}
+      const p = { file,id: rid(), userId: me.id, title: clip(b.title, 100), content: clip(b.content, 5000), createdAt: now(), views: 0, likes: [], comments: [] }; P.push(p); save(); sync('board'); return p; }
     const p = find(s[1]);
     if (s[2] === 'comments') { if (!clip(b.text, 500).trim()) bad('댓글을 입력하세요'); p.comments.push({ id: rid(), userId: me.id, text: clip(b.text, 500), createdAt: now() }); save(); sync('board'); return {}; }
     if (s[2] === 'like') { const i = p.likes.indexOf(me.id); i < 0 ? p.likes.push(me.id) : p.likes.splice(i, 1); save(); sync('board'); return { likes: p.likes.length }; }
@@ -164,6 +220,8 @@ export function createApp({ store, env = process.env, fetchFn = globalThis.fetch
     if(method!=="DELETE") bad("허용되지 않은 요청",405); D.posts = P.filter(x => x.id !== p.id); save(); sync('board'); return null;
   }
   function adminRoute(method, s, b) { // s[0] === 'admin'
+    if (s[1] === 'backup' && method === 'GET') return makeBackup();
+    if (s[1] === 'restore' && method === 'POST') return restoreBackup(b);
     if (s[1] !== 'problems') bad('404', 404);
     if (s[2] === 'check') { try { const q = learn(JSON.parse(JSON.stringify({ ...b, id: 'chk' }))); return { ok: true, report: q.learnReport }; } catch (e) { return { ok: false, error: e.message }; } }
     if (method === 'GET') return D.problems;
